@@ -1,6 +1,6 @@
 // Service worker de PrestaYan: permite instalar la app y abrirla sin conexión.
 // Al subir una versión nueva, cambia el número de CACHE para forzar la actualización.
-const CACHE = 'prestayan-v38';
+const CACHE = 'prestayan-v40';
 const ARCHIVOS = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {
@@ -24,8 +24,13 @@ self.addEventListener('activate', e => {
 // Primero la red (siempre la versión más reciente); si no hay conexión, la copia guardada.
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;
+  // CAMBIO: al abrir la app (navegación) se pide la página sin usar la
+  // caché del navegador, para traer siempre la última versión subida.
+  const pedido = e.request.mode === 'navigate'
+    ? fetch(e.request.url, { cache: 'no-store', credentials: 'same-origin' })
+    : fetch(e.request);
   e.respondWith(
-    fetch(e.request)
+    pedido
       .then(resp => {
         if (resp && resp.ok && new URL(e.request.url).origin === location.origin) {
           const copia = resp.clone();

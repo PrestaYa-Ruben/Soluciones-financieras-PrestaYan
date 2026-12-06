@@ -6841,6 +6841,7 @@ body.modo-oscuro .gpd-pie{ border-color:#2A3040; }
 .aviso-actualizacion-texto span{ font-size:12.5px; color:#C9D0F0; }
 .aviso-actualizacion-btn{ flex:0 0 auto; border:none; border-radius:999px; padding:10px 16px; background:#2FB45A; color:#FFFFFF; font-size:14px; font-weight:800; font-family:inherit; cursor:pointer; }
 .aviso-actualizacion-cerrar{ flex:0 0 auto; width:28px; height:28px; border:none; background:transparent; color:#C9D0F0; font-size:20px; line-height:1; cursor:pointer; padding:0; }
+.cuota-globo-detalle{ font-size:12px; font-weight:500; color:#BFC7EA; margin:-1px 0 3px; } /* NUEVO (a pedido) */
 .cuota-globo-flecha{ position:absolute; bottom:-7px; width:14px; height:14px; margin-left:-7px; background:#232C5E; transform:rotate(45deg); border-radius:2px; }
 body.modo-oscuro .cuotas-barra{ background:#2A3040; }
 body.modo-oscuro .cuota-bloque{ background:#1F2530; color:#9BA4B4; }
@@ -21981,6 +21982,22 @@ body.modo-oscuro .cuota-bloque.activo{ border-color:#FFFFFF; }
       }
     }
   }
+  // NUEVO (a pedido): lo que el cliente entregó de verdad en los pagos que
+  // saldaron esta cuota (si en esa misma entrega pagó de más y se pasó a la
+  // cuota siguiente, se cuenta la entrega completa). Solo lee los pagos.
+  function valorEntregadoCuota(prestamo, numeroCuota){
+    const pagos = (prestamo.pagos || []).filter(pg => pg.aplicarA !== 'mora');
+    const propios = pagos.filter(pg => pg.cuota === numeroCuota);
+    if(!propios.length) return 0;
+    const lotes = new Set(propios.map(pg => pg.lote).filter(l => l != null));
+    const ids = new Set();
+    let total = 0;
+    pagos.forEach(pg => {
+      const entra = (pg.lote != null && lotes.has(pg.lote)) || (pg.cuota === numeroCuota && pg.lote == null);
+      if(entra && !ids.has(pg.id)){ ids.add(pg.id); total += Number(pg.monto) || 0; }
+    });
+    return total;
+  }
   function cerrarGloboCuota(){
     document.querySelectorAll('.cuota-globo').forEach(g => g.remove());
     document.querySelectorAll('.cuota-bloque.activo').forEach(b => b.classList.remove('activo'));
@@ -22017,6 +22034,19 @@ body.modo-oscuro .cuota-bloque.activo{ border-color:#FFFFFF; }
     globo.querySelector('.cuota-globo-titulo').textContent = 'Cuota ' + cuota.numero;
     globo.querySelector('.cuota-globo-valor').textContent = formatearPesos(Math.round(cuota.total));
     globo.querySelector('.cuota-globo-estado').textContent = info.texto;
+    // NUEVO (a pedido): cuota pagada → el valor grande es lo que el cliente
+    // entregó; si fue distinto al valor de la cuota, se aclara debajo.
+    if(info.clase === 'ok'){
+      const entregado = Math.round(valorEntregadoCuota(prestamo, cuota.numero));
+      if(entregado > 0 && Math.abs(entregado - Math.round(cuota.total)) >= 1){
+        globo.querySelector('.cuota-globo-titulo').textContent = 'Cuota ' + cuota.numero + ' · Entregó';
+        globo.querySelector('.cuota-globo-valor').textContent = formatearPesos(entregado);
+        const detalle = document.createElement('div');
+        detalle.className = 'cuota-globo-detalle';
+        detalle.textContent = 'Valor de la cuota ' + formatearPesos(Math.round(cuota.total));
+        globo.querySelector('.cuota-globo-estado').before(detalle);
+      }
+    }
     // NUEVO (a pedido): tocar el globo — cuota pagada: compartir comprobante;
     // cuota sin pagar: ir directo al formulario de abono / pagar cuota.
     const pagadaGlobo = info.clase === 'ok';
@@ -32267,11 +32297,63 @@ body.modo-oscuro .cuota-bloque.activo{ border-color:#FFFFFF; }
       btn.disabled = true;
       window.__prestayanActualizando = true;
       const enEspera = registro && registro.waiting;
-      if(enEspera) enEspera.postMessage({ tipo: 'ACTUALIZAR' });
-      else location.reload();
-      setTimeout(()=> location.reload(), 3000); // respaldo
+      if(enEspera){
+        enEspera.postMessage({ tipo: 'ACTUALIZAR' });
+        setTimeout(recargarVersionNueva, 3000); // respaldo
+      }else{
+        recargarVersionNueva();
+      }
     });
   }
+  // NUEVO (a pedido): revisión directa de la versión al abrir la app.
+  // Se lee el número de versión del service-worker.js que está en el
+  // servidor y se compara con la versión de esta app; si el del servidor es
+  // mayor, sale el aviso. Funciona aunque el navegador no avise solo
+  // (p. ej. al volver a abrir la app desde segundo plano en iPhone).
+  const VERSION_APP = 'prestayan-v40';
+  function numeroVersionApp(texto){
+    const m = /prestayan-v(\d+)/.exec(texto || '');
+    return m ? Number(m[1]) : 0;
+  }
+  let revisandoVersionServidor = false;
+  async function revisarVersionServidor(){
+    if(revisandoVersionServidor || location.protocol === 'file:' || !navigator.onLine) return;
+    revisandoVersionServidor = true;
+    try{
+      const resp = await fetch('service-worker.js?revision=' + Date.now(), { cache: 'no-store' });
+      if(!resp.ok) return;
+      const versionServidor = numeroVersionApp(await resp.text());
+      if(versionServidor > numeroVersionApp(VERSION_APP)){
+        let registro = null;
+        try{
+          if('serviceWorker' in navigator){
+            registro = await navigator.serviceWorker.getRegistration();
+            if(registro) registro.update().catch(()=>{});
+          }
+        }catch(err){}
+        mostrarAvisoActualizacion(registro);
+      }
+    }catch(err){
+      // sin conexión u otro error: no se muestra nada
+    }finally{
+      revisandoVersionServidor = false;
+    }
+  }
+  // Carga la versión nueva sin pasar por copias viejas guardadas.
+  async function recargarVersionNueva(){
+    try{
+      if(window.caches){
+        const claves = await caches.keys();
+        await Promise.all(claves.filter(k => k.startsWith('prestayan-')).map(k => caches.delete(k)));
+      }
+    }catch(err){}
+    location.replace(location.pathname + '?actualizado=' + Date.now() + location.hash);
+  }
+  window.addEventListener('load', ()=> setTimeout(revisarVersionServidor, 1500));
+  document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) revisarVersionServidor(); });
+  window.addEventListener('online', revisarVersionServidor);
+  setInterval(revisarVersionServidor, 30 * 60 * 1000);
+
   function registrarAvisoActualizacion(registro){
     if(!registro) return;
     const hayAnterior = !!navigator.serviceWorker.controller;
