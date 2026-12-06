@@ -20204,6 +20204,24 @@ body.modo-oscuro .cuota-bloque.activo{ border-color:#FFFFFF; }
   }
 
   let canvasTicketActual = null;
+  let nombreTicketActual = 'resumen-credito.png', tituloTicketActual = 'Resumen de crédito'; // NUEVO (a pedido)
+
+  // NUEVO (a pedido): último pago registrado del crédito (el más reciente
+  // en guardarse) junto con los demás registros de esa misma entrega (lote).
+  function datosUltimoComprobantePrestamo(prestamo){
+    const pagos = (prestamo && prestamo.pagos) || [];
+    if(!pagos.length) return null;
+    const ultimo = pagos.reduce((a, b)=> (Number(b.id) > Number(a.id) ? b : a));
+    let grupo = (ultimo.lote != null)
+      ? pagos.filter(pg => pg.lote === ultimo.lote && (ultimo.aplicarA === 'mora' ? pg.id === ultimo.id : pg.aplicarA !== 'mora'))
+      : [ultimo];
+    if(!grupo.length) grupo = [ultimo];
+    grupo = grupo.slice().sort((a, b)=> ((a.cuota || 0) - (b.cuota || 0)) || (a.id - b.id));
+    const numeroCuota = grupo[0].cuota;
+    const cuota = (prestamo.plan || []).find(c => c.numero === numeroCuota) || (prestamo.plan || [])[0];
+    if(!cuota) return null;
+    return { cuota, pagos: grupo };
+  }
   const ticketPrestamoOverlay = document.getElementById('ticket-prestamo-overlay');
   const ticketPrestamoImg = document.getElementById('ticket-prestamo-img');
 
@@ -20213,7 +20231,30 @@ body.modo-oscuro .cuota-bloque.activo{ border-color:#FFFFFF; }
     // Finalizado) se muestra el MISMO "Resumen de crédito" que se comparte
     // desde el ícono de compartir (generarCanvasResumenPrestamo). La
     // función anterior generarCanvasTicketPrestamo() se conserva, sin uso.
-    canvasTicketActual = generarCanvasResumenPrestamo(prestamo, cliente);
+    // CAMBIO (a pedido): la píldora muestra SIEMPRE el último comprobante
+    // que se debe entregar. Sin pagos todavía → el "Resumen de crédito" de
+    // siempre; con pagos → el comprobante del último pago registrado (con
+    // todo lo que el cliente entregó en esa vez, aunque cubriera varias
+    // cuotas). Usa los mismos generadores de siempre.
+    canvasTicketActual = null;
+    nombreTicketActual = 'resumen-credito.png';
+    tituloTicketActual = 'Resumen de crédito';
+    const ultimoComprobante = datosUltimoComprobantePrestamo(prestamo);
+    if(ultimoComprobante){
+      const clienteAnterior = clienteEnDetalle;
+      try{
+        if(cliente) clienteEnDetalle = cliente; // el comprobante toma el nombre de aquí
+        canvasTicketActual = generarCanvasComprobante(prestamo, ultimoComprobante.cuota, ultimoComprobante.pagos);
+        nombreTicketActual = 'comprobante-' + (prestamo.codigo || 'pago') + '-cuota' + ultimoComprobante.cuota.numero + '.png';
+        tituloTicketActual = 'Comprobante de pago';
+      }catch(err){
+        console.warn('No se pudo generar el último comprobante, se muestra el resumen:', err);
+        canvasTicketActual = null;
+      }finally{
+        clienteEnDetalle = clienteAnterior;
+      }
+    }
+    if(!canvasTicketActual) canvasTicketActual = generarCanvasResumenPrestamo(prestamo, cliente);
     ticketPrestamoImg.src = canvasTicketActual.toDataURL('image/png');
     ticketPrestamoOverlay.style.display = 'flex';
   }
@@ -20230,11 +20271,11 @@ body.modo-oscuro .cuota-bloque.activo{ border-color:#FFFFFF; }
     const blob = await new Promise(resolve => canvasTicketActual.toBlob(resolve, 'image/png', 1));
     if(!blob){ alert('No se pudo generar la imagen. Intenta de nuevo.'); return; }
 
-    const nombreArchivo = 'resumen-credito.png';
+    const nombreArchivo = nombreTicketActual || 'resumen-credito.png'; // CAMBIO (a pedido)
     const archivo = new File([blob], nombreArchivo, { type: 'image/png' });
 
     if(navigator.share && navigator.canShare && navigator.canShare({ files: [archivo] })){
-      try{ await navigator.share({ files: [archivo], title: 'Resumen de crédito' }); return; }
+      try{ await navigator.share({ files: [archivo], title: tituloTicketActual || 'Resumen de crédito' }); return; }
       catch(err){
         if(err && err.name === 'AbortError') return;
         console.warn('navigator.share no funcionó, se usa la descarga como respaldo:', err);
@@ -24718,9 +24759,25 @@ body.modo-oscuro .cuota-bloque.activo{ border-color:#FFFFFF; }
     // aparecer igual (porque el préstamo sí quedaba finalizado), pero el
     // comprobante no reflejaba el pago real. Ahora pagoEspecifico también
     // puede ser un ARREGLO con todos los pagos de esa misma transacción.
-    const pagosCuota = Array.isArray(pagoEspecifico)
+    let pagosCuota = Array.isArray(pagoEspecifico)
       ? pagoEspecifico
       : (pagoEspecifico ? [pagoEspecifico] : pagosDeCuota(prestamo, cuota.numero));
+    // NUEVO (a pedido): al compartir después el comprobante de una cuota
+    // (lista de cuotas / globo de la barra), si ese pago fue parte de una
+    // entrega mayor repartida en varias cuotas (ej. entregó $200.000 y la
+    // cuota era $120.000), se incluyen todos los registros de esa misma
+    // entrega (mismo "lote"), para que "PAGO RECIBIDO" muestre lo que el
+    // cliente entregó de verdad. Solo se agrupan registros ya guardados.
+    if(!pagoEspecifico && pagosCuota.length){
+      const lotes = new Set(pagosCuota.map(pg => pg.lote).filter(l => l != null));
+      if(lotes.size){
+        const yaIncluidos = new Set(pagosCuota.map(pg => pg.id));
+        const extras = (prestamo.pagos || []).filter(pg => lotes.has(pg.lote) && !yaIncluidos.has(pg.id) && pg.aplicarA !== 'mora');
+        if(extras.length){
+          pagosCuota = pagosCuota.concat(extras).sort((a, b)=> (new Date(a.fecha) - new Date(b.fecha)) || ((a.cuota || 0) - (b.cuota || 0)) || (a.id - b.id));
+        }
+      }
+    }
     const ultimoPago = pagosCuota[pagosCuota.length - 1];
     const montoAbonado = pagosCuota.reduce((s, p) => s + p.monto, 0);
     const metodo = ultimoPago ? (nombresMetodoPago[ultimoPago.metodoPago] || ultimoPago.metodoPago) : '—';
@@ -25044,7 +25101,7 @@ body.modo-oscuro .cuota-bloque.activo{ border-color:#FFFFFF; }
     ctx.fillStyle = colorTitulo;
     ctx.font = fuente(700, 17);   // A pedido: aún más pequeño (antes 21; al inicio 26)
     ctx.textAlign = 'center';
-    ctx.fillText(esRecargoMora ? 'RECARGO PAGADO' : (tituloSoloInteres || 'ABONO REALIZADO'), centroX, yEtiquetaAbono); // NUEVO: título propio en créditos a solo intereses
+    ctx.fillText(esRecargoMora ? 'RECARGO PAGADO' : (tituloSoloInteres || 'PAGO RECIBIDO') /* CAMBIO (a pedido): antes 'ABONO REALIZADO' */, centroX, yEtiquetaAbono); // NUEVO: título propio en créditos a solo intereses
 
     // Caja verde muy clara + monto (el elemento más grande del comprobante)
     trazarRectRedondeado(ctx, xCajaMonto, yCajaMonto, anchoCajaMonto, altoCajaMonto, 30);
